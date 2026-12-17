@@ -1,0 +1,196 @@
+name: Reusable Android Signed APK Release
+
+on:
+  workflow_call:
+    inputs:
+      java_version:
+        description: 'Temurin JDK version to use for Gradle build'
+        required: false
+        type: string
+        default: '21'
+      gradle_task:
+        description: 'Gradle task that builds the release APK'
+        required: false
+        type: string
+        default: ':app:assembleRelease'
+      apk_glob:
+        description: 'Glob matching the built signed release APK'
+        required: false
+        type: string
+        default: 'app/build/outputs/apk/release/*.apk'
+    secrets:
+      KEYSTORE_BASE64:
+        description: 'Base64-encoded release JKS/PKCS12 keystore'
+        required: true
+      KEYSTORE_PASSWORD:
+        description: 'Release keystore password'
+        required: true
+      KEY_ALIAS:
+        description: 'Release signing key alias'
+        required: true
+      KEY_PASSWORD:
+        description: 'Release signing key password'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release-apk:
+    name: Build Signed APK, Generate meta.json & Publish Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Validate tag ref and required signing secrets
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" != refs/tags/* ]]; then
+            echo "::error::Release workflow must run on a Git tag (refs/tags/*)."
+            exit 1
+          fi
+          missing=0
+          for var in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [[ -z "${!var:-}" ]]; then
+              echo "::error::Required signing secret '${var}' is empty or missing."
+              missing=1
+            fi
+          done
+          if [[ "${missing}" -ne 0 ]]; then
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up JDK with Gradle cache
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: ${{ inputs.java_version }}
+          cache: 'gradle'
+
+      - name: Decode release keystore into RUNNER_TEMP
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          KEYSTORE_FILE="${RUNNER_TEMP}/release.jks"
+          printf '%s' "${KEYSTORE_BASE64}" | tr -d '\r\n' | base64 --decode > "${KEYSTORE_FILE}"
+          chmod 600 "${KEYSTORE_FILE}"
+          if [[ ! -s "${KEYSTORE_FILE}" ]]; then
+            echo "::error::Decoded keystore file is empty."
+            exit 1
+          fi
+
+      - name: Build signed release APK
+        env:
+          RELEASE_KEYSTORE_PATH: ${{ runner.temp }}/release.jks
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          GRADLE_TASK: ${{ inputs.gradle_task }}
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          ./gradlew "${GRADLE_TASK}" --stacktrace
+
+      - name: Extract APK metadata with aapt2 and generate meta.json
+        id: metadata
+        env:
+          APK_GLOB: ${{ inputs.apk_glob }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          # shellcheck disable=SC2206
+          matches=( ${APK_GLOB} )
+          signed_apks=()
+          for candidate in "${matches[@]}"; do
+            if [[ -f "${candidate}" && "${candidate}" != *-unsigned.apk ]]; then
+              signed_apks+=( "${candidate}" )
+            fi
+          done
+
+          if [[ "${#signed_apks[@]}" -ne 1 ]]; then
+            echo "::error::Expected exactly 1 signed APK matching '${APK_GLOB}', found ${#signed_apks[@]}."
+            exit 1
+          fi
+
+          APK_PATH="${signed_apks[0]}"
+          APK_FILENAME="$(basename "${APK_PATH}")"
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [[ -z "${SDK_ROOT}" || ! -d "${SDK_ROOT}/build-tools" ]]; then
+            echo "::error::Android SDK build-tools directory not found."
+            exit 1
+          fi
+
+          AAPT2_BIN="$(find "${SDK_ROOT}/build-tools" -maxdepth 2 -type f -name aapt2 | sort -V | tail -n 1)"
+          if [[ -z "${AAPT2_BIN}" || ! -x "${AAPT2_BIN}" ]]; then
+            echo "::error::aapt2 binary not found in ${SDK_ROOT}/build-tools."
+            exit 1
+          fi
+
+          APKSIGNER_BIN="$(find "${SDK_ROOT}/build-tools" -maxdepth 2 -type f -name apksigner | sort -V | tail -n 1 || true)"
+          if [[ -n "${APKSIGNER_BIN}" && -x "${APKSIGNER_BIN}" ]]; then
+            "${APKSIGNER_BIN}" verify --verbose "${APK_PATH}" > /dev/null
+          fi
+
+          BADGING="$("${AAPT2_BIN}" dump badging "${APK_PATH}")"
+          SHA256="$(sha256sum "${APK_PATH}" | awk '{print $1}')"
+          OUT_DIR="${RUNNER_TEMP}/release-assets"
+          mkdir -p "${OUT_DIR}"
+          META_PATH="${OUT_DIR}/meta.json"
+
+          export BADGING APK_FILENAME SHA256 META_PATH
+          python3 - <<'PY'
+          import json, os, re, sys
+
+          badging = os.environ["BADGING"]
+          match = re.search(
+              r"^package:\s+name='([^']+)'\s+versionCode='(\d+)'\s+versionName='([^']+)'",
+              badging,
+              re.MULTILINE,
+          )
+          if not match:
+              print("::error::Failed to parse package metadata from aapt2 dump badging output.", file=sys.stderr)
+              sys.exit(1)
+
+          package_name, version_code_str, version_name = match.groups()
+          version_code = int(version_code_str)
+          if version_code <= 0:
+              print("::error::versionCode must be a positive integer.", file=sys.stderr)
+              sys.exit(1)
+
+          meta = {
+              "packageName": package_name,
+              "versionCode": version_code,
+              "versionName": version_name,
+              "apkFileName": os.environ["APK_FILENAME"],
+              "sha256": os.environ["SHA256"],
+          }
+          with open(os.environ["META_PATH"], "w", encoding="utf-8") as fh:
+              json.dump(meta, fh, indent=2)
+              fh.write("\n")
+          print(f"Generated meta.json for {package_name} v{version_name} ({version_code})")
+          PY
+
+          echo "apk_path=${APK_PATH}" >> "${GITHUB_OUTPUT}"
+          echo "meta_path=${META_PATH}" >> "${GITHUB_OUTPUT}"
+
+      - name: Publish signed APK and meta.json to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v3
+        with:
+          generate_release_notes: true
+          files: |
+            ${{ steps.metadata.outputs.apk_path }}
+            ${{ steps.metadata.outputs.meta_path }}
+
+      - name: Remove temporary keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/release.jks"
