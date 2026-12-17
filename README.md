@@ -1,0 +1,2 @@
+# KozoPlayStore
+Main app store
