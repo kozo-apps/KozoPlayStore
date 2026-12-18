@@ -1,0 +1,14 @@
+# Exclude signing secrets, local config, and build artifacts from IDE / Code Assist indexing.
+# Note: Antigravity Agent built-in file/command tools also require explicit Deny permission rules.
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+secrets.properties
+local.properties
+*.apk
+*.aab
+build/
+app/build/
+.gradle/

@@ -1,0 +1,27 @@
+# Secrets & Signing Keystores (never commit)
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+secrets.properties
+local.properties
+
+# Android / Gradle build outputs
+*.apk
+*.ap_
+*.aab
+*.dex
+*.class
+build/
+app/build/
+.gradle/
+captures/
+.cxx/
+.externalNativeBuild/
+
+# IDE & OS files
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
